@@ -16,8 +16,9 @@ else
   case $RUNNER_OS-$RUNNER_ARCH in
     macOS-*) platform=macos-universal ;;
     Linux-X64) platform=linux-x86_64 ;;
+    Linux-ARM64) platform=linux-arm64 ;;
     *)
-      echo "${couldnt}There's no sync-bench build for $RUNNER_OS on $RUNNER_ARCH. Run the job on macos-latest, or on ubuntu-latest for lint and doctor."
+      echo "${couldnt}There's no sync-bench build for $RUNNER_OS on $RUNNER_ARCH. Run the job on macos-latest, or on ubuntu-latest or ubuntu-24.04-arm for lint and doctor."
       exit 2
       ;;
   esac

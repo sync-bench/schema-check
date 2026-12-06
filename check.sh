@@ -13,8 +13,10 @@ set -uo pipefail
 status=0
 bold=$'\e[1m' red=$'\e[31m' green=$'\e[32m' yellow=$'\e[33m' dim=$'\e[2m' reset=$'\e[0m'
 
-# One entry per check, in order: its name for a sentence, its heading, and its result.
-names=() headings=() results=() states=() reports=()
+# One entry per check, in order: its name for a sentence, its heading, its result, its report for
+# the log, and the markdown the CLI wrote for the job summary.
+names=() headings=() results=() states=() reports=() markdowns=()
+markdown=""
 # Every workflow command for the pull request, printed together at the end.
 annotations=""
 
@@ -28,6 +30,8 @@ count() {
 record() {
   local name=$1 heading=$2 state=$3 result=$4 text=$5
   names+=("$name") headings+=("$heading") states+=("$state") results+=("$result") reports+=("$text")
+  markdowns+=("$markdown")
+  markdown=""
 
   local mark colour
   case $state in
@@ -48,10 +52,15 @@ couldnt() {
   status=2
 }
 
-# Runs the CLI, setting output and code.
+# Runs the CLI, setting output, code, and the job summary markdown it wrote, which is empty when it
+# couldn't run.
 capture() {
-  output=$("$SYNC_BENCH" "$@" --format github 2>&1)
+  local file
+  file=$(mktemp)
+  output=$(GITHUB_STEP_SUMMARY=$file "$SYNC_BENCH" "$@" --format github 2>&1)
   code=$?
+  markdown=$(<"$file")
+  rm -f "$file"
 }
 
 # Records what capture got, split into the report and its annotations.
@@ -179,8 +188,9 @@ if [[ -n $annotations ]]; then
   echo "::endgroup::"
 fi
 
-# The job summary: a table of results, then each check's report. Text from the app's files is
-# escaped, so a file name can't add markdown or HTML to the page.
+# The job summary: a table of results, then each check's findings as the CLI wrote them, which
+# escapes text from the app's files. Text the CLI didn't write as markdown is escaped here, so a
+# file name can't add markdown or HTML to the page either way.
 html() {
   local text=${1//&/&amp;}
   text=${text//</&lt;}
@@ -202,8 +212,11 @@ if [[ -n ${GITHUB_STEP_SUMMARY:-} ]]; then
       printf '| %s | %s %s |\n' "$(html "${headings[i]}")" "$icon" "$(html "${results[i]}")"
     done
     for i in "${!names[@]}"; do
-      [[ -z ${reports[i]} ]] && continue
-      printf '\n#### %s\n\n<pre>%s</pre>\n' "$(html "${headings[i]}")" "$(html "${reports[i]}")"
+      if [[ -n ${markdowns[i]} ]]; then
+        printf '\n#### %s\n\n%s\n' "$(html "${headings[i]}")" "${markdowns[i]}"
+      elif [[ -n ${reports[i]} ]]; then
+        printf '\n#### %s\n\n<pre>%s</pre>\n' "$(html "${headings[i]}")" "$(html "${reports[i]}")"
+      fi
     done
   } >>"$GITHUB_STEP_SUMMARY"
 fi
