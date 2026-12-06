@@ -1,28 +1,84 @@
 #!/usr/bin/env bash
-# Runs each check named in CHECKS, shows its report in the log and the job summary with an
-# annotation per finding, and exits with the worst check's code, so a finding fails the job.
+# Runs each check named in CHECKS and exits with the worst check's code, so a finding fails the job.
 # With CHECKS empty it runs lint and doctor, which need no setup, and the schema check too once a
 # container is named. There, a repo with no Xcode project skips doctor with a warning, since a
 # generated project may not be committed; doctor named outright fails the job instead.
+#
+# The log shows each check under a heading with its result, then one line saying what failed. The
+# annotations that mark each finding on the pull request come last, folded, since GitHub also
+# prints each one in the log and the report above already says the same thing. The job summary
+# gets a table of results and each check's report.
 set -uo pipefail
 
 status=0
-couldnt="::error title=sync-bench couldn't check::"
+bold=$'\e[1m' red=$'\e[31m' green=$'\e[32m' yellow=$'\e[33m' dim=$'\e[2m' reset=$'\e[0m'
 
-# Sets report and code to the check's output and exit code.
-run() {
-  report=$("$SYNC_BENCH" "$@" --format github 2>&1)
+# One entry per check, in order: its name for a sentence, its heading, and its result.
+names=() headings=() results=() states=() reports=()
+# Every workflow command for the pull request, printed together at the end.
+annotations=""
+
+# The words for a count: "1 error", "2 notes".
+count() {
+  local n=$1 noun=$2
+  ((n == 1)) && echo "1 $noun" || echo "$n ${noun}s"
+}
+
+# Records a check and prints its heading and report. state is passed, failed, couldnt or skipped.
+record() {
+  local name=$1 heading=$2 state=$3 result=$4 text=$5
+  names+=("$name") headings+=("$heading") states+=("$state") results+=("$result") reports+=("$text")
+
+  local mark colour
+  case $state in
+    passed) mark="✓" colour=$green
+      [[ $result != "nothing to fix" ]] && colour=$yellow ;;
+    failed | couldnt) mark="✕" colour=$red ;;
+    *) mark="–" colour=$dim ;;
+  esac
+  printf '\n%s%s%s  %s%s %s%s\n' "$bold" "$heading" "$reset" "$colour" "$mark" "$result" "$reset"
+  [[ -n $text ]] && printf '%s\n' "$text"
+}
+
+# A check that couldn't start, with the annotation that says why on the pull request.
+couldnt() {
+  local name=$1 heading=$2 message=$3
+  annotations+="::error title=sync-bench couldn't run the ${name}::${message}"$'\n'
+  record "$name" "$heading" couldnt "couldn't run" "$message"
+  status=2
+}
+
+# Runs the CLI, setting output and code.
+capture() {
+  output=$("$SYNC_BENCH" "$@" --format github 2>&1)
   code=$?
 }
 
-# Shows the report, whose annotations GitHub picks out of the log, and adds it to the summary.
-summarize() {
-  local title=$1
-  printf '%s\n' "$report"
-  {
-    printf '## %s\n\n' "$title"
-    printf '```text\n%s\n```\n\n' "$(grep -v '^::' <<<"$report")"
-  } >>"$GITHUB_STEP_SUMMARY"
+# Records what capture got, split into the report and its annotations.
+report() {
+  local name=$1 heading=$2
+  local text commands
+  text=$(grep -v '^::' <<<"$output")
+  commands=$(grep '^::' <<<"$output")
+  [[ -n $commands ]] && annotations+="$commands"$'\n'
+
+  local errors notes
+  errors=$(grep -c '^::error ' <<<"$commands")
+  notes=$(grep -c '^::notice ' <<<"$commands")
+
+  local state result
+  if ((code == 0)); then
+    state=passed
+    if ((notes)); then result=$(count "$notes" note); else result="nothing to fix"; fi
+  elif ((code == 1)); then
+    state=failed
+    result=$(count "$errors" error)
+    ((notes)) && result+=", $(count "$notes" note)"
+  else
+    state=couldnt result="couldn't run"
+  fi
+
+  record "$name" "$heading" "$state" "$result" "$text"
   ((code > status)) && status=$code
 }
 
@@ -37,47 +93,119 @@ fi
 for check in ${checks//,/ }; do
   case $check in
     lint)
-      run lint "$APP_PATH"
-      summarize "Lint: \`$APP_PATH\`"
+      capture lint "$APP_PATH"
+      report lint "Lint · $APP_PATH"
       ;;
     doctor)
-      run doctor "$APP_PATH"
-      if $auto && ((code == 2)) && grep -q '\[doctor\.no-project\]' <<<"$report"; then
-        message="Skipped doctor: there's no .xcodeproj in \`$APP_PATH\`. If the project is generated, as with XcodeGen or Tuist, generate it in a step before this one, or set path to its folder."
-        echo "::warning title=sync-bench skipped a check::${message//\`/}"
-        printf '## Doctor: `%s`\n\n%s\n\n' "$APP_PATH" "$message" >>"$GITHUB_STEP_SUMMARY"
+      heading="Doctor · $APP_PATH"
+      capture doctor "$APP_PATH"
+      if $auto && ((code == 2)) && grep -q '\[doctor\.no-project\]' <<<"$output"; then
+        message="There's no .xcodeproj in $APP_PATH. If XcodeGen or Tuist generates the project, generate it in a step before this one, or set path to its folder."
+        annotations+="::warning title=sync-bench skipped doctor::${message}"$'\n'
+        record doctor "$heading" skipped "skipped" "$message"
         continue
       fi
-      summarize "Doctor: \`$APP_PATH\`"
+      report doctor "$heading"
       ;;
     schema)
+      heading="Schema check · ${CONTAINER:-no container}"
       missing=()
       [[ -z ${CONTAINER:-} ]] && missing+=(container)
       [[ -z ${TEAM:-} ]] && missing+=(team)
       [[ -z ${SYNC_BENCH_CKTOOL_TOKEN:-} ]] && missing+=(token)
       if ((${#missing[@]})); then
         printf -v list '%s, ' "${missing[@]}"
-        echo "${couldnt}The schema check needs the container, team and token inputs, and this job has no ${list%, }. The token comes from a repository secret, which pull requests from forks don't get. Set them, or leave schema out of checks."
-        status=2
+        couldnt "schema check" "$heading" "The schema check needs the container, team and token inputs, and this job has no ${list%, }. The token comes from a repository secret, which pull requests from forks don't get. Set them, or leave schema out of checks."
         continue
       fi
       if [[ -n ${RUNNER_OS:-} && $RUNNER_OS != macOS ]]; then
-        echo "${couldnt}The schema check runs on a macOS runner, because it reads the container through cktool, which ships with Xcode. Set runs-on: macos-latest, or run lint and doctor here and the schema check in a macOS job."
-        status=2
+        couldnt "schema check" "$heading" "The schema check runs on a macOS runner, because it reads the container through cktool, which ships with Xcode. Set runs-on: macos-latest, or run lint and doctor here and the schema check in a macOS job."
         continue
       fi
 
       args=(schema check --container "$CONTAINER" --team "$TEAM")
       [[ -n ${APP:-} ]] && args+=(--app "$APP")
       [[ -n ${BUILD:-} ]] && args+=(--build "$BUILD")
-      run "${args[@]}"
-      summarize "Schema check: \`$CONTAINER\`"
+      capture "${args[@]}"
+      report "schema check" "$heading"
       ;;
     *)
-      echo "${couldnt}checks has '$check', which isn't a check. Use lint, doctor or schema, separated by commas, or leave it out to run lint and doctor, and schema once container is set."
-      status=2
+      couldnt "$check" "$check" "checks has '$check', which isn't a check. Use lint, doctor or schema, separated by commas, or leave it out to run lint and doctor, and schema once container is set."
       ;;
   esac
 done
+
+# "doctor", "doctor and lint", "doctor, lint and the schema check".
+sentence_list() {
+  local items=("$@") n=$#
+  if ((n == 1)); then
+    echo "${items[0]}"
+  else
+    local head
+    printf -v head '%s, ' "${items[@]:0:n-1}"
+    echo "${head%, } and ${items[n - 1]}"
+  fi
+}
+
+ran=0 bad=() total_notes=0
+for i in "${!names[@]}"; do
+  [[ ${states[i]} == skipped ]] && continue
+  ((ran += 1))
+  name=${names[i]}
+  [[ $name == "schema check" ]] && name="the schema check"
+  case ${states[i]} in
+    failed) bad+=("$name (${results[i]%%, *})") ;;
+    couldnt) bad+=("$name (couldn't run)") ;;
+  esac
+done
+total_notes=$(grep -c '^::notice ' <<<"$annotations")
+
+notes_line=""
+((total_notes)) && notes_line=" $(count "$total_notes" note), which fail$( ((total_notes == 1)) && echo "s") nothing."
+
+if ((${#bad[@]})); then
+  verdict="${#bad[@]} of $(count "$ran" check) failed: $(sentence_list "${bad[@]}")."
+  printf '\n%s%s✕ %s%s%s\n' "$bold" "$red" "$verdict" "$reset" "$notes_line"
+else
+  verdict="$(count "$ran" check), nothing to fix."
+  ((ran == 1)) && verdict="1 check, nothing to fix."
+  printf '\n%s%s✓ %s%s%s\n' "$bold" "$green" "$verdict" "$reset" "$notes_line"
+fi
+
+if [[ -n $annotations ]]; then
+  printf '%sEach finding is also marked on the pull request, and the job summary has the full report.%s\n' "$dim" "$reset"
+  echo "::group::Annotations for the pull request"
+  printf '%s' "$annotations"
+  echo "::endgroup::"
+fi
+
+# The job summary: a table of results, then each check's report. Text from the app's files is
+# escaped, so a file name can't add markdown or HTML to the page.
+html() {
+  local text=${1//&/&amp;}
+  text=${text//</&lt;}
+  text=${text//>/&gt;}
+  text=${text//|/&#124;}
+  printf '%s' "$text"
+}
+
+if [[ -n ${GITHUB_STEP_SUMMARY:-} ]]; then
+  {
+    printf '### sync-bench: %s\n\n' "$(html "$verdict")"
+    printf '| Check | Result |\n| --- | --- |\n'
+    for i in "${!names[@]}"; do
+      case ${states[i]} in
+        passed) icon="✅" ;;
+        failed | couldnt) icon="❌" ;;
+        *) icon="➖" ;;
+      esac
+      printf '| %s | %s %s |\n' "$(html "${headings[i]}")" "$icon" "$(html "${results[i]}")"
+    done
+    for i in "${!names[@]}"; do
+      [[ -z ${reports[i]} ]] && continue
+      printf '\n#### %s\n\n<pre>%s</pre>\n' "$(html "${headings[i]}")" "$(html "${reports[i]}")"
+    done
+  } >>"$GITHUB_STEP_SUMMARY"
+fi
 
 exit "$status"

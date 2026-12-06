@@ -39,6 +39,14 @@ inputs:
 runs:
   using: composite
   steps:
+    # A token from a repository secret is masked already; one from anywhere else isn't, until this.
+    - name: Mask the token
+      if: inputs.token != ''
+      shell: bash
+      env:
+        TOKEN: ${{ inputs.token }}
+      run: echo "::add-mask::$TOKEN"
+
     - name: Install sync-bench
       shell: bash
       run: '"$GITHUB_ACTION_PATH/install.sh"'
