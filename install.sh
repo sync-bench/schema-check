@@ -39,7 +39,8 @@ else
     exit 2
   fi
 
-  tar -xzf "$bin/$tarball" -C "$bin" sync-bench
+  # The whole tarball, since GNU tar on Linux won't match `sync-bench` to its `./sync-bench`.
+  tar -xzf "$bin/$tarball" -C "$bin"
   rm "$bin/$tarball"
 fi
 
