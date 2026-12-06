@@ -1,11 +1,16 @@
-name: Sync Bench schema check
-description: Fail the job when iCloud's Production lacks what the app saves, or the app's models or project setup break sync.
+name: Sync Bench
+description: Catch iCloud sync mistakes before they ship. Models CloudKit refuses, missing project setup, and schema Production lacks.
+author: Sync Bench
+
+branding:
+  icon: cloud
+  color: black
 
 inputs:
   checks:
-    description: Which checks to run, separated by commas. lint and doctor need no token and run on Linux; schema needs container, team and token, and a macOS runner.
+    description: Which checks to run, separated by commas. Left out, it runs lint and doctor, and schema too once container is set. lint and doctor need no token and run on Linux; schema needs container, team and token, and a macOS runner.
     required: false
-    default: schema
+    default: ""
   path:
     description: The folder holding the app's .xcodeproj and its source, for lint and doctor.
     required: false
@@ -34,22 +39,9 @@ inputs:
 runs:
   using: composite
   steps:
-    # Built from source until a release binary exists to download. The copy in sync-bench/schema-check
-    # carries a cli-version file naming the CLI release it installs; this workspace's copy has none.
-    - name: Build sync-bench
+    - name: Install sync-bench
       shell: bash
-      run: |
-        if [[ -f "$GITHUB_ACTION_PATH/cli-version" ]]; then
-          cargo install --locked --quiet --root "$RUNNER_TEMP/sync-bench" \
-            --git https://github.com/sync-bench/sync-bench \
-            --tag "v$(<"$GITHUB_ACTION_PATH/cli-version")" sync-bench
-          echo "SYNC_BENCH=$RUNNER_TEMP/sync-bench/bin/sync-bench" >>"$GITHUB_ENV"
-        else
-          cargo build --release --locked --quiet --bin sync-bench \
-            --manifest-path "$GITHUB_ACTION_PATH/../../Cargo.toml" \
-            --target-dir "$RUNNER_TEMP/sync-bench-target"
-          echo "SYNC_BENCH=$RUNNER_TEMP/sync-bench-target/release/sync-bench" >>"$GITHUB_ENV"
-        fi
+      run: '"$GITHUB_ACTION_PATH/install.sh"'
 
     - name: Run the checks
       shell: bash
